@@ -50,6 +50,20 @@ class ScanTest(unittest.TestCase):
         times = [e["time"] for e in tl]
         self.assertEqual(times, sorted(times))
 
+    def test_root_sees_other_users_homes(self):
+        user = self.home / "home" / "greg"
+        (user / ".claude" / "projects").mkdir(parents=True)
+        (user / ".claude" / "projects" / "s.jsonl").write_text("{}")
+        proj = user / "a" / "b" / "c" / "d"
+        proj.mkdir(parents=True)
+        (proj / ".claude").mkdir()
+        with mock.patch.object(scan.os, "geteuid", create=True, return_value=0):
+            homes = scan.user_homes()
+        self.assertIn(self.home, homes)
+        res = {r.name: r for r in scan.scan(probe=False, homes=[self.home, user], project_roots=[self.home], depth=6)}
+        self.assertIn("first_used", res["Claude Code"].usage)
+        self.assertEqual(res["Claude Code"].projects, [str(proj)])
+
 
 if __name__ == "__main__":
     unittest.main()
