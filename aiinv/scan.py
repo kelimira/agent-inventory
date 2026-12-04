@@ -23,6 +23,8 @@ PROJECT_MARKERS = {"CLAUDE.md": "Claude Code", ".claude": "Claude Code", "AGENTS
                    ".continue": "Continue", ".clinerules": "Cline / Roo", ".kiro": "Kiro"}
 SECRET_KEY = re.compile(r"(token|secret|key|password|credential)", re.I)
 MAX_FILES = 20000
+MAX_SESSIONS = 500  # newest transcripts parsed per agent
+MAX_LINES = 20000  # per transcript
 
 
 def iso(ts: float | None) -> str | None:
@@ -43,6 +45,7 @@ class Result:
     credentials: dict = field(default_factory=dict)
     mcp_servers: list[str] = field(default_factory=list)
     projects: list[str] = field(default_factory=list)
+    activity: dict = field(default_factory=dict)
 
 
 def _json_version(start: Path, pkg: str | None = None) -> str | None:
@@ -147,6 +150,139 @@ def usage_stats(spec: Spec, home: Path) -> dict:
             "most_recent_file": recent[1] if recent else None}
 
 
+def _bump(d: dict, key) -> None:
+    if isinstance(key, str) and key:
+        d[key] = d.get(key, 0) + 1
+
+
+def _parse_transcript(path: Path, acc: dict) -> None:
+    """Fold one JSONL transcript (Claude Code or Codex layout) into counters. Never stores message text."""
+    stamps = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for n, line in enumerate(f):
+                if n >= MAX_LINES:
+                    break
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict):
+                    continue
+                pl = e["payload"] if isinstance(e.get("payload"), dict) else {}
+                msg = e["message"] if isinstance(e.get("message"), dict) else {}
+                if isinstance(e.get("timestamp"), str):
+                    stamps.append(e["timestamp"])
+                _bump(acc["models"], msg.get("model") or pl.get("model"))
+                _bump(acc["versions"], e.get("version") or pl.get("cli_version"))
+                _bump(acc["git_branches"], e.get("gitBranch"))
+                if isinstance(cwd := e.get("cwd") or pl.get("cwd"), str):
+                    acc["cwds"].add(cwd)
+                role = msg.get("role") or (pl.get("role") if pl.get("type") == "message" else None)
+                _bump(acc["messages"], role)
+                if isinstance(content := msg.get("content"), list):
+                    for c in content:
+                        if isinstance(c, dict) and c.get("type") == "tool_use":
+                            _bump(acc["tools"], c.get("name"))
+                if pl.get("type") in ("function_call", "custom_tool_call"):
+                    _bump(acc["tools"], pl.get("name"))
+                if isinstance(u := msg.get("usage"), dict):
+                    for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                        acc["tokens"][k] = acc["tokens"].get(k, 0) + (u.get(k) or 0)
+                if pl.get("type") == "token_count" and isinstance(pl.get("info"), dict):
+                    t = pl["info"].get("total_token_usage") or {}
+                    acc["codex_totals"][str(path)] = {k: t.get(k, 0) for k in ("input_tokens", "output_tokens", "cached_input_tokens")}
+    except OSError:
+        return
+    acc["sessions"] += 1
+    if stamps:
+        acc["starts"].append(min(stamps))
+        acc["ends"].append(max(stamps))
+
+
+def activity_details(spec: Spec, home: Path) -> dict:
+    """Usage statistics mined from local transcripts, history files and agent state files."""
+    files: list[tuple[float, Path]] = []
+    prompts = 0
+    for rel in spec.usage:
+        base = home / rel
+        if base.is_file() and base.suffix == ".jsonl":
+            try:
+                with open(base, encoding="utf-8", errors="replace") as f:
+                    prompts += sum(1 for _ in f)
+            except OSError:
+                pass
+        elif base.is_dir():
+            for root, dirs, names in os.walk(base):
+                dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+                for n in names:
+                    if n.endswith(".jsonl"):
+                        p = Path(root) / n
+                        try:
+                            files.append((p.stat().st_mtime, p))
+                        except OSError:
+                            continue
+    files.sort(reverse=True)
+    acc = {"sessions": 0, "models": {}, "versions": {}, "git_branches": {}, "tools": {}, "messages": {},
+           "tokens": {}, "codex_totals": {}, "cwds": set(), "starts": [], "ends": []}
+    for _, p in files[:MAX_SESSIONS]:
+        _parse_transcript(p, acc)
+    out: dict = {}
+    if files:
+        out["transcript_files"] = len(files)
+        out["sessions_parsed"] = acc["sessions"]
+    if prompts:
+        out["history_entries"] = prompts
+    for k in ("models", "versions", "git_branches", "tools", "messages"):
+        if acc[k]:
+            out[k] = dict(sorted(acc[k].items(), key=lambda kv: -kv[1]))
+    tokens = dict(acc["tokens"])
+    for t in acc["codex_totals"].values():
+        for k, v in t.items():
+            tokens[k] = tokens.get(k, 0) + (v or 0)
+    if tokens:
+        out["tokens"] = tokens
+    if acc["cwds"]:
+        out["working_dirs"] = sorted(acc["cwds"])[:50]
+    if acc["starts"]:
+        out["earliest_message"], out["latest_message"] = min(acc["starts"]), max(acc["ends"])
+        busy: dict = {}
+        for t in acc["starts"]:
+            _bump(busy, t[:10])
+        out["busiest_days"] = dict(sorted(busy.items(), key=lambda kv: -kv[1])[:3])
+    out.update(_state_file_stats(spec, home))
+    return out
+
+
+def _state_file_stats(spec: Spec, home: Path) -> dict:
+    """Counters the agent keeps itself (~/.claude.json, ~/.claude/stats-cache.json)."""
+    out: dict = {}
+    if spec.name != "Claude Code":
+        return out
+    try:
+        d = json.loads((home / ".claude.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    if isinstance(d, dict):
+        for k in ("numStartups", "firstStartTime", "installMethod", "autoUpdates"):
+            if k in d:
+                out[k] = d[k]
+        if isinstance(d.get("projects"), dict):
+            out["tracked_projects"] = len(d["projects"])
+            cost = sum(p.get("lastCost") or 0 for p in d["projects"].values() if isinstance(p, dict))
+            if cost:
+                out["last_session_cost_usd_total"] = round(cost, 4)
+    try:
+        sc = json.loads((home / ".claude/stats-cache.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        sc = {}
+    if isinstance(sc, dict):
+        for k in ("totalSessions", "totalMessages", "firstSessionDate", "lastComputedDate", "modelUsage"):
+            if k in sc:
+                out[k] = sc[k]
+    return out
+
+
 def _json_keys(path: Path) -> list[str]:
     try:
         d = json.loads(path.read_text("utf-8"))
@@ -231,6 +367,21 @@ def _merge(a: Result, b: Result) -> None:
     a.credentials["has_access"] |= b.credentials["has_access"]
     a.mcp_servers = sorted(set(a.mcp_servers) | set(b.mcp_servers))
     a.projects = sorted(set(a.projects) | set(b.projects))
+    for k, v in b.activity.items():
+        cur = a.activity.get(k)
+        if cur is None:
+            a.activity[k] = v
+        elif isinstance(v, dict):
+            for kk, vv in v.items():
+                cur[kk] = cur.get(kk, 0) + vv if isinstance(vv, (int, float)) and isinstance(cur.get(kk, 0), (int, float)) else vv
+        elif isinstance(v, (int, float)) and isinstance(cur, (int, float)):
+            a.activity[k] = cur + v
+        elif isinstance(v, list):
+            a.activity[k] = sorted(set(cur) | set(v))[:50]
+        elif k.startswith("earliest"):
+            a.activity[k] = min(cur, v)
+        elif k.startswith("latest"):
+            a.activity[k] = max(cur, v)
 
 
 def scan(probe: bool = True, project_roots: list[Path] | None = None, depth: int = 4,
@@ -241,8 +392,9 @@ def scan(probe: bool = True, project_roots: list[Path] | None = None, depth: int
     for home in homes:
         for spec in CATALOG:
             r = Result(spec.name, spec.kind, find_installs(spec, probe, home), usage_stats(spec, home),
-                       credential_info(spec, home), mcp_servers(spec, home), projects.get(spec.name, []))
-            if not (r.installs or r.usage or r.projects or r.credentials["files"]):
+                       credential_info(spec, home), mcp_servers(spec, home), projects.get(spec.name, []),
+                       activity_details(spec, home))
+            if not (r.installs or r.usage or r.projects or r.credentials["files"] or r.activity):
                 continue
             if spec.name in merged:
                 _merge(merged[spec.name], r)
@@ -290,6 +442,9 @@ def main(argv: list[str] | None = None) -> int:
               + (f"  env={','.join(c['env_vars_set'])}" if c["env_vars_set"] else ""))
         for f in c["files"]:
             print(f"           file {f['path']} mode={f['mode']} modified={f['modified']}")
+        for k, v in r.activity.items():
+            print(f"  {k}: " + (", ".join(f"{a}={b}" for a, b in list(v.items())[:8]) if isinstance(v, dict)
+                               else f"{len(v)} dirs" if isinstance(v, list) else str(v)))
         if r.mcp_servers:
             print(f"  mcp:     {', '.join(r.mcp_servers)}")
         if r.projects:
